@@ -56,22 +56,36 @@ abstract interface class GatewayTurnApplicationSession {
 /// whole application is disposed. A changed connection configuration receives
 /// a distinct scope without retaining plaintext credentials in the key.
 class GatewayTurnApplicationController {
-  final GatewayTurnApplicationSessionFactory _sessionFactory;
+  final GatewayTurnApplicationSessionFactory? sessionFactory;
   final Map<String, GatewayTurnApplicationSession> _sessions = {};
+  final Map<String, DesktopGatewayClient> _clients = {};
   bool _closed = false;
 
-  GatewayTurnApplicationController({
-    GatewayTurnApplicationSessionFactory? sessionFactory,
-  }) : _sessionFactory =
-           sessionFactory ??
-           ((connection) => _CoordinatorGatewayTurnApplicationSession(
-             DesktopGatewayClient.fromConnection(connection),
-           ));
+  GatewayTurnApplicationController({this.sessionFactory});
+
+  DesktopGatewayClient? clientFor(SavedConnection connection) {
+    if (_closed) throw StateError('Gateway turn application owner is closed.');
+    if (connection.desktopGatewayUrl?.trim().isEmpty ?? true) return null;
+    final key = _connectionScopeKey(connection);
+    return _clients.putIfAbsent(key, () {
+      return DesktopGatewayClient.fromConnection(connection);
+    });
+  }
 
   GatewayTurnApplicationSession sessionFor(SavedConnection connection) {
     if (_closed) throw StateError('Gateway turn application owner is closed.');
     final key = _connectionScopeKey(connection);
-    return _sessions.putIfAbsent(key, () => _sessionFactory(connection));
+    return _sessions.putIfAbsent(key, () {
+      final factory = sessionFactory;
+      if (factory != null) return factory(connection);
+      final client = clientFor(connection);
+      if (client == null) {
+        throw StateError(
+          'A Desktop Gateway URL is required for turn recovery.',
+        );
+      }
+      return _CoordinatorGatewayTurnApplicationSession(client);
+    });
   }
 
   int get retainedSessionCount => _sessions.length;
@@ -81,11 +95,21 @@ class GatewayTurnApplicationController {
     _closed = true;
     final sessions = _sessions.values.toList(growable: false);
     _sessions.clear();
+    final clients = _clients.values.toList(growable: false);
+    _clients.clear();
     Object? firstError;
     StackTrace? firstStack;
     for (final session in sessions) {
       try {
         await session.close();
+      } catch (error, stack) {
+        firstError ??= error;
+        firstStack ??= stack;
+      }
+    }
+    for (final client in clients) {
+      try {
+        client.close();
       } catch (error, stack) {
         firstError ??= error;
         firstStack ??= stack;
@@ -187,11 +211,7 @@ class _CoordinatorGatewayTurnApplicationSession
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
-    try {
-      await _registry.closeAll();
-    } finally {
-      _client.close();
-    }
+    await _registry.closeAll();
   }
 
   @override

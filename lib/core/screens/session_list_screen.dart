@@ -79,7 +79,7 @@ class _SessionListScreenState extends State<SessionListScreen> {
     );
     if (widget.connection.desktopGatewayUrl?.trim().isNotEmpty == true) {
       try {
-        _desktopGateway = DesktopGatewayClient.fromConnection(
+        _desktopGateway = widget.turnApplicationController.clientFor(
           widget.connection,
         );
       } on ArgumentError {
@@ -157,7 +157,6 @@ class _SessionListScreenState extends State<SessionListScreen> {
   @override
   void dispose() {
     _searchController.dispose();
-    _desktopGateway?.close();
     _client.close();
     super.dispose();
   }
@@ -387,7 +386,8 @@ class _SessionListScreenState extends State<SessionListScreen> {
       appBar: AppBar(
         title: Text(
           'HERMES',
-          style: TextStyle(fontFamily: 'Cinzel', 
+          style: TextStyle(
+            fontFamily: 'Cinzel',
             fontWeight: FontWeight.w700,
             letterSpacing: 6,
             fontSize: 22,
@@ -433,7 +433,8 @@ class _SessionListScreenState extends State<SessionListScreen> {
                 children: [
                   Text(
                     'HERMES',
-                    style: TextStyle(fontFamily: 'Cinzel', 
+                    style: TextStyle(
+                      fontFamily: 'Cinzel',
                       fontSize: 22,
                       fontWeight: FontWeight.w700,
                       color: const Color(0xFFD4AF37),

@@ -148,6 +148,13 @@ typedef StreamCallback = void Function(StreamEvent event);
 typedef ConnectionCallback = void Function(bool connected);
 typedef GatewayReadyCallback = void Function(Map<String, dynamic> frame);
 
+class ReplayEventsResult {
+  final bool truncated;
+  final int count;
+
+  const ReplayEventsResult({required this.truncated, required this.count});
+}
+
 /// WebSocket client for the Hermes JSON-RPC gateway.
 class WsClient {
   final String baseUrl;
@@ -158,6 +165,8 @@ class WsClient {
   int _nextId = 1;
   int _connectionGeneration = 0;
   int _nextConnectionClosedListenerToken = 1;
+  String? _replayEpoch;
+  final Map<String, int> _lastSeenSeq = {};
 
   /// Pending requests: id -> (completer, timer).
   final Map<int, _Pending> _pending = {};
@@ -395,6 +404,16 @@ class WsClient {
     if (pinned == null) {
       _gatewayReadyCanonical = canonical;
       _gatewayReadyFrame = frame;
+      final payload = frame['params'] is Map
+          ? (frame['params'] as Map)['payload']
+          : null;
+      final epoch = payload is Map ? payload['replay_epoch'] as String? : null;
+      if (epoch != null) {
+        if (_replayEpoch != null && _replayEpoch != epoch) {
+          _lastSeenSeq.clear();
+        }
+        _replayEpoch = epoch;
+      }
       final ready = _gatewayReadyCompleter;
       if (ready != null && !ready.isCompleted) ready.complete(frame);
       try {
@@ -496,6 +515,14 @@ class WsClient {
   }
 
   void _dispatchEvent(StreamEvent event) {
+    if (event.sessionId case final sessionId?) {
+      if (event.seq case final seq?) {
+        final current = _lastSeenSeq[sessionId];
+        if (current == null || seq > current) {
+          _lastSeenSeq[sessionId] = seq;
+        }
+      }
+    }
     try {
       onStreamEvent?.call(event);
     } catch (_) {
@@ -510,6 +537,28 @@ class WsClient {
         listener(event);
       } catch (_) {
         // One session observer cannot block other listeners or cleanup.
+      }
+    }
+  }
+
+  String? get replayEpoch => _replayEpoch;
+  int? getLastSeenSeq(String sessionId) => _lastSeenSeq[sessionId];
+
+  void Function() addSessionListener(
+    String sessionId,
+    StreamCallback callback,
+  ) {
+    final listeners = _sessionStreams.putIfAbsent(sessionId, () => []);
+    listeners.add(callback);
+    return () => removeSessionListener(sessionId, callback);
+  }
+
+  void removeSessionListener(String sessionId, StreamCallback callback) {
+    final listeners = _sessionStreams[sessionId];
+    if (listeners != null) {
+      listeners.remove(callback);
+      if (listeners.isEmpty) {
+        _sessionStreams.remove(sessionId);
       }
     }
   }
@@ -800,15 +849,95 @@ class WsClient {
 
   /// Resume an existing session.
   Future<String> resumeSession(String sessionId) async {
+    final result = await resumeSessionState(sessionId);
+    return result['session_id'] as String? ?? sessionId;
+  }
+
+  /// Full resume payload from stock Hermes `session.resume`.
+  Future<Map<String, dynamic>> resumeSessionState(String sessionId) async {
     final result = await send('session.resume', {'session_id': sessionId});
-    if (result['error'] != null) {
+    final error = result['error'];
+    if (error != null) {
       throw _gatewayResponseError(
         'session.resume',
-        result['error'],
+        error,
         fallbackMessage: 'Unknown error',
       );
     }
-    return result['result']?['session_id'] as String? ?? sessionId;
+    final map = result['result'];
+    if (map is Map<String, dynamic>) return map;
+    return <String, dynamic>{'session_id': sessionId};
+  }
+
+  /// Request missed events since `last_seen` via stock `session.events.since`.
+  Future<Map<String, dynamic>> eventsSince(
+    String sessionId, {
+    int? lastSeen,
+  }) async {
+    final seq = lastSeen ?? _lastSeenSeq[sessionId] ?? 0;
+    final response = await send('session.events.since', {
+      'session_id': sessionId,
+      'last_seen': seq,
+    });
+    final error = response['error'];
+    if (error != null) {
+      throw _gatewayResponseError(
+        'session.events.since',
+        error,
+        fallbackMessage: 'Event replay failed',
+      );
+    }
+    final map = response['result'];
+    if (map is Map<String, dynamic>) return map;
+    return const <String, dynamic>{};
+  }
+
+  /// Replay missed events for a session. Any failure requires an authoritative
+  /// resume/history refresh; replay is never treated as proof of completion.
+  Future<ReplayEventsResult> replayEvents(
+    String sessionId, {
+    int? lastSeen,
+    String? expectedEpoch,
+  }) async {
+    final cursor = lastSeen ?? _lastSeenSeq[sessionId] ?? 0;
+    if (cursor <= 0) {
+      return const ReplayEventsResult(truncated: false, count: 0);
+    }
+    try {
+      final res = await eventsSince(sessionId, lastSeen: cursor);
+      final epoch = res['epoch'] as String?;
+      if (epoch != null &&
+          ((expectedEpoch != null && epoch != expectedEpoch) ||
+              (_replayEpoch != null && epoch != _replayEpoch))) {
+        _replayEpoch = epoch;
+        _lastSeenSeq.clear();
+        return const ReplayEventsResult(truncated: true, count: 0);
+      }
+      if (epoch != null) _replayEpoch = epoch;
+      if (res['truncated'] == true) {
+        return const ReplayEventsResult(truncated: true, count: 0);
+      }
+      final rawEvents = res['events'];
+      var count = 0;
+      if (rawEvents is List) {
+        for (final raw in rawEvents) {
+          if (raw is! Map) continue;
+          final event = parseGatewayEvent(Map<String, dynamic>.from(raw));
+          if (event == null) continue;
+          final current = event.sessionId == null
+              ? null
+              : _lastSeenSeq[event.sessionId!];
+          if (event.seq != null && current != null && event.seq! <= current) {
+            continue;
+          }
+          _dispatchEvent(event);
+          count++;
+        }
+      }
+      return ReplayEventsResult(truncated: false, count: count);
+    } catch (_) {
+      return const ReplayEventsResult(truncated: true, count: 0);
+    }
   }
 
   Future<void> setSessionTitle(String sessionId, String title) async {

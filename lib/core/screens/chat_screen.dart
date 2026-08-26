@@ -174,6 +174,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   late final Future<ChatModelOverrideStore> _chatModelStore;
   late final Future<void> _sessionModelRestore;
   DesktopGatewayClient? _desktopGateway;
+  bool _desktopGatewayOwned = false;
+  void Function()? _desktopAsyncEventCancel;
+  void Function()? _desktopConnectionCancel;
+  void Function()? _sessionStreamCancel;
+  bool _recoveringDesktopSession = false;
   GatewayTurnApplicationSession? _turnApplicationSession;
   DesktopConnectionState _desktopConnectionState =
       DesktopConnectionState.disconnected;
@@ -264,14 +269,27 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _sessionModelRestore = _restoreSessionModelOverride();
     if (widget.connection.desktopGatewayUrl?.trim().isNotEmpty == true) {
       try {
-        _desktopGateway = DesktopGatewayClient.fromConnection(
-          widget.connection,
+        _desktopGateway =
+            widget.turnApplicationController?.clientFor(widget.connection) ??
+            DesktopGatewayClient.fromConnection(widget.connection);
+        _desktopGatewayOwned = (widget.turnApplicationController == null);
+        _desktopAsyncEventCancel = _desktopGateway!.addAsyncEventListener(
+          _handleDesktopAsyncEvent,
         );
-        _desktopGateway!.setAsyncEventListener(_handleDesktopAsyncEvent);
-        _desktopGateway!.setConnectionListener((state) {
-          if (mounted) setState(() => _desktopConnectionState = state);
+        _desktopConnectionCancel = _desktopGateway!.addConnectionListener((
+          state,
+        ) {
+          if (!mounted) return;
+          setState(() => _desktopConnectionState = state);
+          if (state == DesktopConnectionState.disconnected &&
+              _desktopGateway!.getActiveTurn(widget.session.id) != null) {
+            unawaited(_recoverDesktopGatewaySession());
+          }
         });
-        unawaited(_ensureDesktopSession());
+        _sessionStreamCancel = _desktopGateway!.addSessionListener(
+          widget.session.id,
+          (event) => _handleDesktopGatewayEvent(event, _responseGeneration),
+        );
       } on ArgumentError {
         // The regular mobile chat remains usable; selection surfaces the
         // actionable configuration error when Desktop attachments are needed.
@@ -340,8 +358,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         List<AttachmentDraft>.from(_attachmentDrafts),
       ),
     );
-    _desktopGateway?.setAsyncEventListener(null);
-    _desktopGateway?.close();
+    _sessionStreamCancel?.call();
+    _desktopConnectionCancel?.call();
+    _desktopAsyncEventCancel?.call();
+    _sessionStreamCancel = null;
+    _desktopConnectionCancel = null;
+    _desktopAsyncEventCancel = null;
+    if (_desktopGatewayOwned) _desktopGateway?.close();
     _textController.dispose();
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
@@ -355,7 +378,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     } else if (state == AppLifecycleState.resumed) {
       _appInBackground = false;
       unawaited(_turnNotifications.cancelAll());
-      if (_desktopGateway != null) unawaited(_ensureDesktopSession());
+      if (_desktopGateway != null) {
+        unawaited(_recoverDesktopGatewaySession());
+      }
       if (_turnApplicationSession != null && !_legacyTransportFallback) {
         unawaited(_recoverPendingTurn());
       }
@@ -365,17 +390,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   Future<void> _initializeChat() async {
     await _fetchMessages();
     if (!mounted) return;
-    await _recoverPendingTurn(allowLegacyFallback: true);
-  }
-
-  Future<void> _ensureDesktopSession() async {
-    final gateway = _desktopGateway;
-    if (gateway == null) return;
-    try {
-      await gateway.ensureSession(widget.session.id);
-    } catch (_) {
-      // The composer remains available. The next send retries with a fresh
-      // single-use ticket and surfaces an actionable error if it still fails.
+    if (_desktopGateway != null) {
+      await _recoverDesktopGatewaySession();
+    }
+    if (_turnApplicationSession != null) {
+      await _recoverPendingTurn(allowLegacyFallback: true);
     }
   }
 
@@ -681,6 +700,68 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         _error = errStr;
         _loading = false;
       });
+    }
+  }
+
+  Future<void> _recoverDesktopGatewaySession() async {
+    final gateway = _desktopGateway;
+    if (gateway == null || !mounted || _recoveringDesktopSession) return;
+    _recoveringDesktopSession = true;
+    try {
+      final state = await gateway.resumeSession(widget.session.id);
+      if (!mounted) return;
+      final inflightUser = state.inflightUser ?? '';
+      final inflightAssistant = state.inflightAssistant ?? '';
+      setState(() {
+        _responseGeneration++;
+        if (state.messages.isNotEmpty &&
+            (state.replayTruncated || state.isRunning || _messages.isEmpty)) {
+          _messages = state.messages
+              .map((message) => Map<String, dynamic>.from(message))
+              .toList();
+          _loading = false;
+        }
+        if (inflightUser.isNotEmpty &&
+            !_messages.any(
+              (message) =>
+                  message['role'] == 'user' &&
+                  message['content'] == inflightUser,
+            )) {
+          _messages.add({'role': 'user', 'content': inflightUser});
+        }
+        if (state.isRunning) {
+          if (_messages.isEmpty || _messages.last['role'] != 'assistant') {
+            _messages.add({'role': 'assistant', 'content': inflightAssistant});
+          } else {
+            _messages.last['content'] = inflightAssistant;
+          }
+          _activeResponseTransport = _ResponseTransport.desktop;
+          _sending = true;
+          _streaming = true;
+          _gatewayTurnStatus = const GatewayTurnStatus(
+            kind: 'streaming',
+            text: 'Hermes is responding…',
+          );
+        } else {
+          _activeResponseTransport = _ResponseTransport.none;
+          _sending = false;
+          _streaming = false;
+          _gatewayTurnStatus = state.error == null
+              ? null
+              : GatewayTurnStatus(kind: 'error', text: state.error!);
+        }
+      });
+      _scheduleStreamingFollow();
+      if (state.pendingApproval != null) {
+        _showGatewayApproval(state.pendingApproval!, _responseGeneration);
+      }
+      if (state.pendingClarify != null) {
+        _queueClarifyPrompt(state.pendingClarify!, _responseGeneration);
+      }
+    } catch (_) {
+      // REST history remains available and prompt.submit is never repeated.
+    } finally {
+      _recoveringDesktopSession = false;
     }
   }
 
@@ -1688,7 +1769,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             await desktopGateway!.submitPrompt(
               sessionId: widget.session.id,
               text: prompt,
-              onEvent: onEvent,
             );
           }
         },
@@ -1982,17 +2062,32 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           event.data['rendered']?.toString() ??
           event.data['text']?.toString() ??
           '';
-      if (completeText.isNotEmpty) {
-        setState(() {
-          final assistant = _lastAssistantMessage();
-          if (assistant != null) {
-            final current = assistant['content']?.toString() ?? '';
-            if (current.isEmpty) _registerMaterializedAssistantMessage();
-            assistant['content'] = completeText;
-          }
-        });
-        _scheduleStreamingFollow();
-      }
+      setState(() {
+        final assistant = _lastAssistantMessage();
+        if (assistant != null && completeText.isNotEmpty) {
+          final current = assistant['content']?.toString() ?? '';
+          if (current.isEmpty) _registerMaterializedAssistantMessage();
+          assistant['content'] = completeText;
+        }
+        _streaming = false;
+        _sending = false;
+        _gatewayTurnStatus = null;
+        _activeResponseTransport = _ResponseTransport.none;
+      });
+      _scheduleScrollTarget(_scrollCoordinator.endStreaming());
+      return;
+    }
+    if (event.type == 'error' || event.type == 'turn.error') {
+      setState(() {
+        _streaming = false;
+        _sending = false;
+        _activeResponseTransport = _ResponseTransport.none;
+        _gatewayTurnStatus = GatewayTurnStatus(
+          kind: 'error',
+          text: event.data['message']?.toString() ?? 'Hermes turn failed.',
+        );
+      });
+      _scrollCoordinator.cancelStreaming();
       return;
     }
     if (event.type.startsWith('tool.')) {
